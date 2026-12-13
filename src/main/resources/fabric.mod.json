@@ -1,0 +1,23 @@
+{
+  "schemaVersion": 1,
+  "id": "lifesteal",
+  "version": "${version}",
+  "name": "Lifesteal Story Mode",
+  "description": "Kill players to steal their hearts. Lose all your hearts and you're out - unless someone revives you.",
+  "authors": ["You"],
+  "license": "MIT",
+  "environment": "*",
+  "entrypoints": {
+    "main": ["com.lifesteal.Lifesteal"],
+    "client": ["com.lifesteal.client.LifestealClient"]
+  },
+  "suggests": {
+    "carpet": "*"
+  },
+  "depends": {
+    "fabricloader": ">=0.18.1",
+    "minecraft": "1.21.11",
+    "java": ">=21",
+    "fabric-api": "*"
+  }
+}

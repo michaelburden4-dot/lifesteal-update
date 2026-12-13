@@ -1,0 +1,15 @@
+{
+  "type": "minecraft:crafting_shaped",
+  "category": "misc",
+  "pattern": [
+    "DND",
+    "NTN",
+    "DND"
+  ],
+  "key": {
+    "D": "minecraft:diamond_block",
+    "N": "minecraft:netherite_ingot",
+    "T": "minecraft:totem_of_undying"
+  },
+  "result": { "id": "lifesteal:heart", "count": 1 }
+}
