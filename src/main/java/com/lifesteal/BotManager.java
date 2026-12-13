@@ -236,6 +236,6 @@ public final class BotManager {
 
     /** Run a command as the server (silent). Used by ChapterManager to drive Carpet's /player. */
     public static void run(MinecraftServer server, String command) {
-        server.getCommandManager().executeWithPrefix(server.getCommandSource().withSilent(), command);
+        Compat.runCommand(server, command);
     }
 }
