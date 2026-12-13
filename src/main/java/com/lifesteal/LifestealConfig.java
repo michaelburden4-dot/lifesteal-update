@@ -63,6 +63,10 @@ public class LifestealConfig {
     public int chapterRunTimeoutTicks = 3000;
     /** Chapter 1: if true your teammates also keep within chapterTeamMaxDist of YOU (so they come back to you); if false they only stay with each other. */
     public boolean chapterTeamFollowsYou = false;
+    /** Bots now and then say something in chat (about what they are doing). false = silent bots. */
+    public boolean chapterBotChat = true;
+    /** Least ticks between two chat messages of the same bot (3600 = 3 minutes; the real gap is random, up to about 3x this). */
+    public int chapterBotChatMinTicks = 3600;
 
     // ---- Chapter 2: The First Wars ----
     /** Chapter 2: most bots spawned (each one is a real fake player, so this is heavy). */
@@ -142,6 +146,7 @@ public class LifestealConfig {
         chapterTeamMinDist = Math.max(3, chapterTeamMinDist);
         chapterTeamMaxDist = Math.max(chapterTeamMinDist + 10, chapterTeamMaxDist);
         chapterRunDist = Math.max(0, chapterRunDist);
+        chapterBotChatMinTicks = Math.max(600, chapterBotChatMinTicks);
         chapterRunTimeoutTicks = Math.max(200, chapterRunTimeoutTicks);
         chapter2MaxBots = Math.max(5, chapter2MaxBots);
         chapter2MinRadius = Math.max(40, chapter2MinRadius);
