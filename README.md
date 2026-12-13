@@ -175,3 +175,20 @@ Fabric API and Fabric Carpet in the same instance.
 - Loom: `build.gradle` uses `fabric-loom` 1.14-SNAPSHOT. If it complains, bump it to the version fabricmc.net/develop lists.
 - This was ported from a 1.21.1 version. Chapter 3 and the 1.21.9+ world-getter fix (`Compat.world`, now `getEntityWorld`) were written without access to the Minecraft/Yarn jars, so
   the first `./gradlew build` on a machine with internet is the real test. Send the first compile error if there is one. Anything that calls a Minecraft method whose name changed between versions goes through `Compat.java` where possible.
+
+
+## Chapter 1 progression (v1.3.3)
+Bots work through: wood -> stone -> iron (furnace + smelting) -> diamond pickaxe/sword -> **lapis -> enchanting**.
+Once a bot holds a diamond pickaxe and sword it needs 2 diamonds for a (simulated) enchanting table, then goes cave-mining for
+lapis and spends 3 lapis per item: sword (Sharpness + Unbreaking), pickaxe (Efficiency + Unbreaking), then each diamond armour
+piece as it gets crafted (Protection + Unbreaking). Skill 8+ gets level IV instead of III. No XP, book or obsidian is needed.
+
+## Chapter 1 chat, leaving and teams (v1.4.0)
+- **Chat** (`chapterBotChat`): every 30-90 s a bot says something about what it is doing (wood, stone, iron, diamonds, lapis,
+  enchanting, small talk). Other bots, mostly its teammates, usually answer, and a third sometimes joins in. Bots also answer
+  you when you write in chat (a bot named in your message always answers).
+- **Leaving / joining back** (`chapterBotChurn`): every couple of minutes a bot says goodbye ("brb", "gtg"...), leaves the game
+  and returns 0.5-3 min later next to its teammates. It keeps its inventory, tools and enchants. At most 1 in 8 bots is away.
+- **Teams stay together**: `chapterTeamFollowsYou` is now on by default, so your teammates stay within
+  `chapterTeamMinDist`..`chapterTeamMaxDist` of you as well as of each other. (Existing `config/lifesteal.json` files keep
+  the old value: set it to true by hand.) Bots that rejoin come back beside their team.

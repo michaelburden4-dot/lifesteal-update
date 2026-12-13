@@ -1,0 +1,26 @@
+name: Build mod jar
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - name: Build
+        run: |
+          chmod +x gradlew
+          ./gradlew build --no-daemon
+      - name: Upload the mod jar
+        uses: actions/upload-artifact@v4
+        with:
+          name: lifesteal-story-mode-jar
+          path: |
+            build/libs/*.jar
+            !build/libs/*-sources.jar

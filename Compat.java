@@ -1,0 +1,22 @@
+package com.lifesteal;
+
+import net.minecraft.server.network.ServerPlayerEntity;
+import net.minecraft.server.world.ServerWorld;
+
+/**
+ * Every Minecraft call whose name has changed between recent versions goes through here, so if a mapping
+ * differs on your exact 1.21.11 build there is only this one file to fix.
+ */
+final class Compat {
+    private Compat() {}
+
+    static ServerWorld world(ServerPlayerEntity player) {
+        // 1.21.9+ (Yarn): Entity#getWorld became getEntityWorld, and ServerPlayerEntity#getServerWorld went away.
+        return (ServerWorld) player.getEntityWorld();
+    }
+
+    /** Position of any entity (built from getX/Y/Z, which never changed name). */
+    static net.minecraft.util.math.Vec3d pos(net.minecraft.entity.Entity e) {
+        return new net.minecraft.util.math.Vec3d(e.getX(), e.getY(), e.getZ());
+    }
+}
