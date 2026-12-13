@@ -2,7 +2,7 @@ package com.lifesteal;
 
 import net.minecraft.server.network.ServerPlayerEntity;
 import net.minecraft.server.world.ServerWorld;
-
+import net.minecraft.server.MinecraftServer;
 /**
  * Every Minecraft call whose name has changed between recent versions goes through here, so if a mapping
  * differs on your exact 1.21.11 build there is only this one file to fix.
