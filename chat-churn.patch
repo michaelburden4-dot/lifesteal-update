@@ -1,0 +1,526 @@
+diff -ruN a/src/main/java/com/lifesteal/BotChat.java b/src/main/java/com/lifesteal/BotChat.java
+--- a/src/main/java/com/lifesteal/BotChat.java	1970-01-01 00:00:00.000000000 +0000
++++ b/src/main/java/com/lifesteal/BotChat.java	2026-12-13 21:17:29.293748551 +0000
+@@ -0,0 +1,236 @@
++package com.lifesteal;
++
++import net.fabricmc.fabric.api.message.v1.ServerMessageEvents;
++import net.minecraft.server.MinecraftServer;
++import net.minecraft.server.network.ServerPlayerEntity;
++
++import java.util.ArrayList;
++import java.util.HashMap;
++import java.util.Iterator;
++import java.util.List;
++import java.util.Locale;
++import java.util.Map;
++import java.util.Random;
++
++/**
++ * Chapter bots chatting. Every so often one bot says something about what it is doing; other bots (mostly its
++ * teammates) answer it, sometimes a third joins in. They also answer the player when you write in chat, and say
++ * goodbye / "back" when BotChurn takes them out of the game and brings them back.
++ */
++final class BotChat {
++    private BotChat() {}
++
++    private record Line(String text, String[] replies) {}
++
++    /** A message waiting for its turn to be sent. */
++    private record Pending(String name, String text, long at, int depth, String[] replies) {}
++
++    private static Line L(String text, String... replies) {
++        return new Line(text, replies);
++    }
++
++    private static final Random RNG = new Random();
++
++    // ---------------------------------------------------------------- what bots say
++    private static final Line[] WOOD = {
++            L("need more wood", "same lol", "there's a forest right behind me", "i have a stack if you need it"),
++            L("chopping trees rn", "nice", "get an axe it's way faster", "oak or birch?"),
++            L("these trees go on forever", "fr", "good, free wood", "lol"),
++            L("wood first, everything else later", "facts", "that's the only way", "yep"),
++            L("need planks for a pickaxe", "just punch a tree lol", "same", "ez")};
++    private static final Line[] STONE = {
++            L("getting cobble for a furnace", "smart", "dont forget the stone pick first", "need 8 right?"),
++            L("pickaxe go brrr", "lmao", "stone pick is such an upgrade", "gg"),
++            L("stone tools are so much better", "100%", "fr", "wood pick is so slow")};
++    private static final Line[] IRON = {
++            L("looking for a cave with iron", "caves are scary", "careful of lava", "good luck lol"),
++            L("anyone seen iron?", "found some earlier, a bit east", "nope, none here", "check the caves"),
++            L("smelting iron rn", "nice", "need fuel?", "so slow lol"),
++            L("iron pick when", "soon", "same, almost there", "lets gooo")};
++    private static final Line[] DIAMOND = {
++            L("diamonds when", "ive got none yet", "i heard y -58", "lucky if you find one"),
++            L("i need diamonds so bad", "same", "dig... oh wait we dont dig down", "go find a cave"),
++            L("any diamonds yet?", "nope", "not yet", "dont talk to me about diamonds"),
++            L("found diamonds!!", "WHAT", "no way", "share!!", "gg")};
++    private static final Line[] LAPIS = {
++            L("anyone seen lapis", "its always deep", "i saw some blue stuff in a cave", "nope"),
++            L("need lapis for enchanting", "same", "ooh enchanting time", "good plan")};
++    private static final Line[] ENCHANT = {
++            L("just enchanted my sword", "sharpness??", "ooh nice", "i want that too"),
++            L("enchanting table is so worth it", "100%", "how many diamonds?", "2 diamonds i think"),
++            L("my gear is enchanted now", "gg", "nice one", "show off lol")};
++    private static final Line[] GENERAL = {
++            L("this world is huge", "right?", "i keep getting lost", "fr"),
++            L("ok where is everyone", "i'm with my team", "no idea lol", "behind you"),
++            L("we are lifesteal", "WE ARE LIFESTEAL", "always", "lol yes"),
++            L("dont die guys", "no promises", "lol", "ill try"),
++            L("is it day or night rn", "day i think", "night soon", "dont look at me"),
++            L("honestly this is fun", "yeah its great", "agreed", "same"),
++            L("who else is just vibing", "me", "meee", "always"),
++            L("wait what was that sound", "creeper??", "probably nothing", "i heard it too"),
++            L("im starving", "kill a cow", "same", "i have bread, not sharing"),
++            L("any food?", "nope", "go hunt something", "i ate my last carrot")};
++
++    private static final String[] GENERIC_REPLIES = {
++            "lol", "fr", "true", "same", "yeah", "no way", "haha", "facts", "nice", "bruh", "ok", "w", "gg", "lmao",
++            "i was thinking the same thing", "wait really?", "ya"};
++    private static final String[] HELLO = {"hey", "hey!", "yo", "sup", "hello", "heyy", "wsg"};
++    private static final String[] QUESTION = {
++            "idk lol", "maybe?", "good question", "not sure tbh", "probably", "no clue", "i think so", "ask someone else lol"};
++    private static final String[] BYE = {
++            "gtg", "brb", "be right back", "gotta eat, brb", "my wifi is dying", "lag, brb", "mom is calling me", "afk for a sec",
++            "one sec brb", "bathroom brb"};
++    private static final String[] BACK = {
++            "back", "im back", "ok im back", "sorry, back now", "what did i miss", "back lol", "back!!", "wb me"};
++
++    // ---------------------------------------------------------------- state
++    private static ChapterManager.Run lastRun;
++    private static long nextAmbient;
++    private static final List<Pending> PENDING = new ArrayList<>();
++    private static final Map<String, Long> LAST_SPOKE = new HashMap<>();
++
++    static void register() {
++        // the player talks: a bot (one named in the message, else one of their teammates / any bot) may answer
++        ServerMessageEvents.CHAT_MESSAGE.register((message, sender, params) ->
++                onHumanChat(sender, message.getContent().getString()));
++    }
++
++    // ---------------------------------------------------------------- ticking
++
++    static void tick(MinecraftServer server, ChapterManager.Run r, long now) {
++        LifestealConfig cfg = LifestealConfig.get();
++        if (r != lastRun) {
++            lastRun = r;
++            PENDING.clear();
++            LAST_SPOKE.clear();
++            nextAmbient = now + cfg.chapterBotChatMinTicks;
++        }
++        if (!cfg.chapterBotChat) return;
++
++        for (Iterator<Pending> it = PENDING.iterator(); it.hasNext(); ) {
++            Pending p = it.next();
++            if (now < p.at) continue;
++            it.remove();
++            if (server.getPlayerManager().getPlayer(p.name) == null) continue;
++            speak(server, r, p.name, p.text, now);
++            followUp(server, r, p.name, p.replies, p.depth, now);
++        }
++
++        // something is going on in chat: don't start a new topic
++        if (now < nextAmbient || !PENDING.isEmpty()) return;
++        nextAmbient = now + cfg.chapterBotChatMinTicks + RNG.nextInt(Math.max(1, cfg.chapterBotChatMinTicks * 2));
++
++        List<String> names = new ArrayList<>();
++        for (ChapterBotBrain b : r.brains.values()) names.add(b.name);
++        if (names.isEmpty()) return;
++        String who = names.get(RNG.nextInt(names.size()));
++        ChapterBotBrain brain = r.brains.get(who.toLowerCase(Locale.ROOT));
++        if (server.getPlayerManager().getPlayer(who) == null || cooling(who, now, 600)) return;
++
++        Line line = pick(topicLines(brain == null ? "general" : brain.topic()));
++        speak(server, r, who, line.text(), now);
++        followUp(server, r, who, line.replies(), 0, now);
++    }
++
++    private static Line[] topicLines(String topic) {
++        Line[] lines = switch (topic) {
++            case "wood" -> WOOD;
++            case "stone" -> STONE;
++            case "iron" -> IRON;
++            case "diamond" -> DIAMOND;
++            case "lapis" -> LAPIS;
++            case "enchant" -> ENCHANT;
++            default -> GENERAL;
++        };
++        return RNG.nextInt(100) < 25 ? GENERAL : lines; // sometimes just small talk
++    }
++
++    private static Line pick(Line[] lines) {
++        return lines[RNG.nextInt(lines.length)];
++    }
++
++    private static void speak(MinecraftServer server, ChapterManager.Run r, String name, String text, long now) {
++        ChapterManager.say(server, name, text);
++        LAST_SPOKE.put(name.toLowerCase(Locale.ROOT), now);
++    }
++
++    private static boolean cooling(String name, long now, long ticks) {
++        Long last = LAST_SPOKE.get(name.toLowerCase(Locale.ROOT));
++        return last != null && now - last < ticks;
++    }
++
++    /** After a bot spoke: maybe another bot (usually a teammate) answers, maybe a third one joins in. */
++    private static void followUp(MinecraftServer server, ChapterManager.Run r, String speaker, String[] replies,
++                                 int depth, long now) {
++        if (depth >= 3) return;
++        int chance = depth == 0 ? 65 : depth == 1 ? 35 : 15;
++        if (RNG.nextInt(100) >= chance) return;
++        String who = responder(server, r, speaker, now);
++        if (who == null) return;
++        String[] pool = depth == 0 && replies != null && replies.length > 0 && RNG.nextInt(100) < 80 ? replies : GENERIC_REPLIES;
++        String text = pool[RNG.nextInt(pool.length)];
++        if (RNG.nextInt(100) < 25) text = speaker + " " + text; // sometimes answers by name
++        PENDING.add(new Pending(who, text, now + 40 + RNG.nextInt(100), depth + 1, GENERIC_REPLIES));
++    }
++
++    /** A bot that isn't the speaker, preferably in the same team, that has not talked for a while. */
++    private static String responder(MinecraftServer server, ChapterManager.Run r, String speaker, long now) {
++        int g = r.groupOf.getOrDefault(speaker.toLowerCase(Locale.ROOT), -1);
++        List<String> mates = new ArrayList<>();
++        List<String> others = new ArrayList<>();
++        for (String n : r.present) {
++            if (n.equalsIgnoreCase(speaker) || cooling(n, now, 200)) continue;
++            if (server.getPlayerManager().getPlayer(n) == null) continue;
++            (r.groupOf.getOrDefault(n.toLowerCase(Locale.ROOT), -2) == g ? mates : others).add(n);
++        }
++        List<String> from = !mates.isEmpty() && (others.isEmpty() || RNG.nextInt(100) < 70) ? mates : others;
++        return from.isEmpty() ? null : from.get(RNG.nextInt(from.size()));
++    }
++
++    // ---------------------------------------------------------------- the player talks
++
++    private static void onHumanChat(ServerPlayerEntity sender, String text) {
++        ChapterManager.Run r = ChapterManager.current();
++        LifestealConfig cfg = LifestealConfig.get();
++        if (r == null || !cfg.chapterBotChat || !r.owner.equals(sender.getUuid()) || r.present.isEmpty()) return;
++        if (r != lastRun) { // first chat message of this run
++            lastRun = r;
++            PENDING.clear();
++            LAST_SPOKE.clear();
++            nextAmbient = ChapterManager.now() + cfg.chapterBotChatMinTicks;
++        }
++        long now = ChapterManager.now();
++        String low = text.toLowerCase(Locale.ROOT);
++
++        String who = null;
++        for (String n : r.present) {
++            if (low.contains(n.toLowerCase(Locale.ROOT))) { who = n; break; }
++        }
++        if (who == null) {
++            if (RNG.nextInt(100) >= 60) return; // not everybody answers everything
++            List<String> mates = new ArrayList<>(r.groups.getOrDefault(r.humanGroup, List.of()));
++            mates.retainAll(r.present);
++            List<String> all = new ArrayList<>(r.present);
++            List<String> from = !mates.isEmpty() && RNG.nextInt(100) < 60 ? mates : all;
++            who = from.get(RNG.nextInt(from.size()));
++        }
++
++        String[] pool;
++        if (low.matches(".*\\b(hi|hey|hello|yo|sup|hii|heyy)\\b.*")) pool = HELLO;
++        else if (low.contains("?")) pool = QUESTION;
++        else pool = GENERIC_REPLIES;
++        PENDING.add(new Pending(who, pool[RNG.nextInt(pool.length)], now + 20 + RNG.nextInt(60), 1, GENERIC_REPLIES));
++    }
++
++    // ---------------------------------------------------------------- used by BotChurn
++
++    static void goodbye(MinecraftServer server, ChapterManager.Run r, String name, long now) {
++        if (!LifestealConfig.get().chapterBotChat) return;
++        speak(server, r, name, BYE[RNG.nextInt(BYE.length)], now);
++    }
++
++    static void welcomeBack(String name, long now) {
++        if (!LifestealConfig.get().chapterBotChat) return;
++        PENDING.add(new Pending(name, BACK[RNG.nextInt(BACK.length)], now + 30 + RNG.nextInt(60), 1, GENERIC_REPLIES));
++    }
++}
+diff -ruN a/src/main/java/com/lifesteal/BotChurn.java b/src/main/java/com/lifesteal/BotChurn.java
+--- a/src/main/java/com/lifesteal/BotChurn.java	1970-01-01 00:00:00.000000000 +0000
++++ b/src/main/java/com/lifesteal/BotChurn.java	2026-12-13 21:17:29.294772774 +0000
+@@ -0,0 +1,132 @@
++package com.lifesteal;
++
++import net.minecraft.server.MinecraftServer;
++import net.minecraft.server.network.ServerPlayerEntity;
++import net.minecraft.util.math.Vec3d;
++
++import java.util.ArrayList;
++import java.util.Iterator;
++import java.util.List;
++import java.util.Locale;
++import java.util.Map;
++import java.util.Random;
++
++/**
++ * Chapter 1: bots sometimes say goodbye and leave the game, then join back a while later. A bot that leaves keeps
++ * its brain (furnace, enchants, ...) and its inventory (Carpet saves the player data), and comes back next to its
++ * teammates if any of them are around, otherwise where it left.
++ */
++final class BotChurn {
++    private BotChurn() {}
++
++    private static final Random RNG = new Random();
++
++    /** A bot that is out of the game for now. */
++    static final class Away {
++        final String name;
++        final ChapterBotBrain brain;
++        final double x, y, z;
++        final float yaw;
++        final long returnAt;
++        boolean spawned; // the rejoin was requested
++
++        Away(String name, ChapterBotBrain brain, double x, double y, double z, float yaw, long returnAt) {
++            this.name = name;
++            this.brain = brain;
++            this.x = x;
++            this.y = y;
++            this.z = z;
++            this.yaw = yaw;
++            this.returnAt = returnAt;
++        }
++    }
++
++    static void tick(MinecraftServer server, ChapterManager.Run r, long now) {
++        if (r.chapter != 1) return;
++        LifestealConfig cfg = LifestealConfig.get();
++
++        // 1. bots that said goodbye a moment ago actually leave now
++        for (Iterator<Map.Entry<String, Long>> it = r.leaving.entrySet().iterator(); it.hasNext(); ) {
++            var e = it.next();
++            if (now < e.getValue()) continue;
++            it.remove();
++            leave(server, r, e.getKey(), now);
++        }
++
++        // 2. bots whose time is up join back
++        for (Map.Entry<String, Away> e : new ArrayList<>(r.away.entrySet())) {
++            Away a = e.getValue();
++            if (!a.spawned && now >= a.returnAt) rejoin(server, r, e.getKey(), a);
++        }
++
++        // 3. now and then somebody decides to leave
++        boolean playing = r.phase == ChapterManager.Phase.CHEERING && r.speakAt.isEmpty() && r.startAt.isEmpty();
++        if (!cfg.chapterBotChurn || !playing || r.brains.size() < 4) return;
++        if (r.nextChurn == 0) r.nextChurn = now + cfg.chapterChurnMinTicks + RNG.nextInt(Math.max(1, cfg.chapterChurnMinTicks));
++        if (now < r.nextChurn) return;
++        r.nextChurn = now + cfg.chapterChurnMinTicks / 2 + RNG.nextInt(Math.max(1, cfg.chapterChurnMinTicks));
++
++        int maxAway = Math.max(1, r.brains.size() / 8);
++        if (r.away.size() + r.leaving.size() >= maxAway) return;
++        List<String> keys = new ArrayList<>(r.brains.keySet());
++        String key = keys.get(RNG.nextInt(keys.size()));
++        ServerPlayerEntity bot = server.getPlayerManager().getPlayer(key);
++        if (bot == null || !bot.isAlive() || bot.getHealth() < 14 || r.leaving.containsKey(key)) return;
++        BotChat.goodbye(server, r, bot.getGameProfile().name(), now);
++        r.leaving.put(key, now + 40 + RNG.nextInt(60));
++    }
++
++    private static void leave(MinecraftServer server, ChapterManager.Run r, String key, long now) {
++        ServerPlayerEntity bot = server.getPlayerManager().getPlayer(key);
++        ChapterBotBrain brain = r.brains.get(key);
++        if (bot == null || !bot.isAlive() || brain == null) return;
++        LifestealConfig cfg = LifestealConfig.get();
++        long away = cfg.chapterChurnAwayMinTicks
++                + RNG.nextInt(Math.max(1, cfg.chapterChurnAwayMaxTicks - cfg.chapterChurnAwayMinTicks));
++        String real = bot.getGameProfile().name();
++        r.away.put(key, new Away(real, brain, bot.getX(), bot.getY(), bot.getZ(), bot.getYaw(), now + away));
++        BotManager.run(server, "player " + real + " kill"); // Carpet: this disconnects the fake player (and saves its data)
++    }
++
++    private static void rejoin(MinecraftServer server, ChapterManager.Run r, String key, Away a) {
++        double x = a.x, y = a.y, z = a.z;
++        Vec3d anchor = ChapterManager.teamAnchor(server, r, a.name);
++        if (anchor != null) { // come back next to the team
++            for (int tries = 0; tries < 6; tries++) {
++                double ang = RNG.nextDouble() * Math.PI * 2;
++                double d = 3 + RNG.nextDouble() * 4;
++                double nx = anchor.x + Math.cos(ang) * d;
++                double nz = anchor.z + Math.sin(ang) * d;
++                int gy = ChapterManager.groundY(r.world, (int) Math.floor(nx), (int) Math.floor(nz));
++                if (gy == ChapterManager.INVALID) continue;
++                x = nx;
++                y = gy;
++                z = nz;
++                break;
++            }
++        }
++        a.spawned = true;
++        r.rejoining.add(key);
++        ChapterManager.spawnSlot(server, r, new ChapterManager.Slot(a.name, x, y, z, a.yaw));
++    }
++
++    /** From ChapterManager.onBotJoined. @return true if this was a returning bot (its inventory must be kept). */
++    static boolean onJoined(ChapterManager.Run r, String name, long now) {
++        String key = name.toLowerCase(Locale.ROOT);
++        Away a = r.away.remove(key);
++        if (a == null || !r.rejoining.remove(key)) return false;
++        a.brain.resetAfterRejoin();
++        r.brains.put(key, a.brain);
++        BotChat.welcomeBack(name, now);
++        return true;
++    }
++
++    /** From ChapterManager.onBotGone: a rejoin that never worked out is forgotten. */
++    static void onGone(ChapterManager.Run r, String key) {
++        Away a = r.away.get(key);
++        if (a != null && a.spawned) {
++            r.away.remove(key);
++            r.rejoining.remove(key);
++        }
++    }
++}
+diff -ruN a/src/main/java/com/lifesteal/ChapterBotBrain.java b/src/main/java/com/lifesteal/ChapterBotBrain.java
+--- a/src/main/java/com/lifesteal/ChapterBotBrain.java	2026-12-13 21:11:22.000000000 +0000
++++ b/src/main/java/com/lifesteal/ChapterBotBrain.java	2026-12-13 21:17:29.322180799 +0000
+@@ -99,6 +99,9 @@
+     private final Map<Long, Long> blacklist = new HashMap<>();
+     private long now;
+ 
++    /** What the bot was last working on (for small talk) and a reset used when it joins back after leaving. */
++    private Task lastTask;
++
+     private boolean hasFurnace;
+ 
+     /** Enchanting (after the diamond pickaxe + sword): a simulated table, built from 2 diamonds, then 3 lapis per item. */
+@@ -223,6 +226,7 @@
+ 
+         // 5. work on the current goal
+         Task task = currentTask(bot);
++        lastTask = task;
+         if (task == Task.IRON || task == Task.DIAMOND || task == Task.LAPIS) { // ores: only from caves, found on foot
+             target = null;
+             caveStep(world, bot, run, task, anchor, cfg, now);
+@@ -254,6 +258,30 @@
+         }
+     }
+ 
++    /** One word for what this bot is doing, used by BotChat: wood, stone, iron, diamond, lapis or enchant. */
++    String topic() {
++        if (enchantMask != 0 && lastTask == Task.DIAMOND) return "enchant";
++        return lastTask == null ? "general" : lastTask.name().toLowerCase(Locale.ROOT);
++    }
++
++    /** The bot left the game and came back: forget whatever it was in the middle of (inventory and gear are kept). */
++    void resetAfterRejoin() {
++        mining = null;
++        target = null;
++        cavePath = null;
++        caveOre = null;
++        huntTarget = null;
++        cropTarget = null;
++        moving = false;
++        sprinting = false;
++        regrouping = false;
++        curHotbar = -1;
++        lastPos = null;
++        stuck = 0;
++        strikes = 0;
++        exploreGoal = null;
++    }
++
+     // ================================================================== task selection
+ 
+     private Task currentTask(ServerPlayerEntity bot) {
+diff -ruN a/src/main/java/com/lifesteal/ChapterManager.java b/src/main/java/com/lifesteal/ChapterManager.java
+--- a/src/main/java/com/lifesteal/ChapterManager.java	2026-12-13 19:43:38.000000000 +0000
++++ b/src/main/java/com/lifesteal/ChapterManager.java	2026-12-13 21:17:29.321800793 +0000
+@@ -78,6 +78,11 @@
+         final Map<String, Long> speakAt = new LinkedHashMap<>();
+         final Map<String, Long> startAt = new LinkedHashMap<>();
+         final Map<String, ChapterBotBrain> brains = new LinkedHashMap<>();
++        /** Chapter 1: bots that left the game on purpose (lower-case name -> state), bots about to leave, bots rejoining. */
++        final Map<String, BotChurn.Away> away = new HashMap<>();
++        final Map<String, Long> leaving = new HashMap<>();
++        final Set<String> rejoining = new HashSet<>();
++        long nextChurn = 0;
+         /** How many world scans the bots may still do this tick (keeps 60+ bots from lagging the server). */
+         int scanBudget = 2;
+         /** Chapter 1: how many cave searches the bots may do this tick (each one flood-fills a few thousand blocks). */
+@@ -102,6 +107,7 @@
+         ServerTickEvents.END_SERVER_TICK.register(ChapterManager::tick);
+         ServerLifecycleEvents.SERVER_STOPPING.register(server -> run = null);
+         Chapter3.register();
++        BotChat.register();
+         ServerPlayConnectionEvents.DISCONNECT.register((handler, server) -> {
+             if (run != null && handler.getPlayer().getUuid().equals(run.owner)) stop(server, null);
+         });
+@@ -275,8 +281,9 @@
+         }
+         r.pendingJoin.remove(name);
+         r.present.add(name);
++        boolean back = r.chapter == 1 && BotChurn.onJoined(r, name, tick); // a returning bot keeps its inventory
+         BotManager.run(server, "gamemode survival " + name); // Carpet bots inherit the spawner's mode
+-        BotManager.run(server, "clear " + name);              // naked, nothing in the inventory
++        if (!back) BotManager.run(server, "clear " + name);   // naked, nothing in the inventory
+         if (r.chapter == 2) r.c2.onBotJoined(server, name);
+         if (r.chapter == 3) r.c3.onBotJoined(server, name);
+     }
+@@ -287,6 +294,7 @@
+         r.pendingJoin.remove(name);
+         r.present.remove(name);
+         String key = name.toLowerCase(Locale.ROOT);
++        if (r.chapter == 1) BotChurn.onGone(r, key);
+         r.speakAt.remove(name);
+         r.startAt.remove(name);
+         r.brains.remove(key);
+@@ -310,7 +318,7 @@
+             }
+             return;
+         }
+-        if (r.phase != Phase.SPAWNING && r.present.isEmpty() && srv != null) {
++        if (r.phase != Phase.SPAWNING && r.present.isEmpty() && r.away.isEmpty() && srv != null) {
+             ServerPlayerEntity owner = srv.getPlayerManager().getPlayer(r.owner);
+             if (owner != null) tell(owner, "Chapter 1 is over: everybody is gone.", Formatting.YELLOW);
+             run = null;
+@@ -377,6 +385,11 @@
+         if (r.chapter == 2) r.c2.tick(server, owner, tick);
+         if (r.chapter == 3) r.c3.tick(server, owner, tick);
+ 
++        if (r.chapter == 1) {
++            BotChurn.tick(server, r, tick);
++            BotChat.tick(server, r, tick);
++        }
++
+         // the bots' own thinking
+         r.scanBudget = 2;
+         r.caveBudget = 1;
+diff -ruN a/src/main/java/com/lifesteal/LifestealConfig.java b/src/main/java/com/lifesteal/LifestealConfig.java
+--- a/src/main/java/com/lifesteal/LifestealConfig.java	2026-12-13 19:43:38.000000000 +0000
++++ b/src/main/java/com/lifesteal/LifestealConfig.java	2026-12-13 21:17:29.321538266 +0000
+@@ -62,7 +62,19 @@
+     /** Chapter 1: give up on the run after this many ticks (3000 = 2.5 min), e.g. if a team is stuck behind an ocean. */
+     public int chapterRunTimeoutTicks = 3000;
+     /** Chapter 1: if true your teammates also keep within chapterTeamMaxDist of YOU (so they come back to you); if false they only stay with each other. */
+-    public boolean chapterTeamFollowsYou = false;
++    public boolean chapterTeamFollowsYou = true;
++
++    /** Chapter 1: bots chat now and then, answer each other and answer you. */
++    public boolean chapterBotChat = true;
++    /** Chapter 1: ticks between small-talk messages (20 ticks = 1 s; the real gap is this plus up to twice this). */
++    public int chapterBotChatMinTicks = 600;
++    /** Chapter 1: bots sometimes say goodbye, leave the game and join back later (keeping their gear and progress). */
++    public boolean chapterBotChurn = true;
++    /** Chapter 1: roughly how often (ticks) somebody leaves. */
++    public int chapterChurnMinTicks = 2400;
++    /** Chapter 1: how long a bot stays away (ticks). */
++    public int chapterChurnAwayMinTicks = 600;
++    public int chapterChurnAwayMaxTicks = 3600;
+ 
+     // ---- Chapter 2: The First Wars ----
+     /** Chapter 2: most bots spawned (each one is a real fake player, so this is heavy). */
+@@ -142,6 +154,10 @@
+         chapterTeamMinDist = Math.max(3, chapterTeamMinDist);
+         chapterTeamMaxDist = Math.max(chapterTeamMinDist + 10, chapterTeamMaxDist);
+         chapterRunDist = Math.max(0, chapterRunDist);
++        chapterBotChatMinTicks = Math.max(100, chapterBotChatMinTicks);
++        chapterChurnMinTicks = Math.max(200, chapterChurnMinTicks);
++        chapterChurnAwayMinTicks = Math.max(100, chapterChurnAwayMinTicks);
++        chapterChurnAwayMaxTicks = Math.max(chapterChurnAwayMinTicks + 100, chapterChurnAwayMaxTicks);
+         chapterRunTimeoutTicks = Math.max(200, chapterRunTimeoutTicks);
+         chapter2MaxBots = Math.max(5, chapter2MaxBots);
+         chapter2MinRadius = Math.max(40, chapter2MinRadius);
