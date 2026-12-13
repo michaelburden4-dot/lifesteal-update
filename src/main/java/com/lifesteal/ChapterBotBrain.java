@@ -134,6 +134,12 @@ final class ChapterBotBrain {
     private ServerWorld lastWorld;
     private BlockPos lastFeet;
     private int lastDx, lastDz;
+    // getting out of water and out of pits
+    private boolean swimming;
+    private long escapeUntil, progTick, lastNavTick;
+    private double escapeHeading;
+    private Vec3d progPos;
+    private int progStuck;
     // chat
     private long nextChat;
     private String lastLine = "";
@@ -158,6 +164,7 @@ final class ChapterBotBrain {
         LifestealConfig cfg = LifestealConfig.get();
 
         autoSprint = run.chapter != 2 && run.chapter != 3;
+        if (swimOut(world, bot)) return; // in water: get to shore before anything else
         chatter(bot, run, now);
         if (!autoSprint && now >= nextFood) { // chapters 2 and 3 have no food logic: keep the bots fed
             bot.getHungerManager().setFoodLevel(20);
@@ -598,10 +605,31 @@ final class ChapterBotBrain {
     // ================================================================== movement
 
     private void navigate(ServerWorld world, ServerPlayerEntity bot, Vec3d goal, long now) {
+        // Not getting anywhere for ~10 s (stuck in a pit, behind a wall, wedged in a tree...)? Break out: pick a random
+        // heading and climb / dig upwards that way for a while, whatever the real goal was.
+        Vec3d here = new Vec3d(bot.getX(), bot.getY(), bot.getZ());
+        if (now - lastNavTick > 30 || progPos == null) { progPos = here; progTick = now; progStuck = 0; } // was busy with something else
+        lastNavTick = now;
+        if (now >= escapeUntil && now - progTick >= 120) {
+            progStuck = progPos.distanceTo(here) < 2.0 ? progStuck + 1 : 0;
+            progPos = here;
+            progTick = now;
+            if (progStuck >= 2) {
+                progStuck = 0;
+                escapeUntil = now + 240;
+                escapeHeading = rnd.nextDouble() * Math.PI * 2;
+                detourUntil = 0;
+                mining = null;
+            }
+        }
+        boolean escaping = now < escapeUntil;
+        if (escaping) goal = new Vec3d(bot.getX() + Math.cos(escapeHeading) * 10, bot.getY() + 5, bot.getZ() + Math.sin(escapeHeading) * 10);
+
         double ax = goal.x - bot.getX(), az = goal.z - bot.getZ(), dy = goal.y - bot.getY();
         double len = Math.sqrt(ax * ax + az * az);
         int dyWant = dy > 1.6 ? 1 : dy < -1.6 ? -1 : 0;
-        if (noDigDown && dyWant == -1) dyWant = 0; // walk (and fall off ledges), but never dig a staircase / shaft down
+        boolean wantDown = dyWant == -1;
+        if (noDigDown && !escaping && dyWant == -1) dyWant = 0; // walk (and fall off ledges), but never dig a staircase / shaft down
         boolean aligned = Math.abs(ax) < 0.8 && Math.abs(az) < 0.8;
         if (aligned && dyWant == 0) { stopMoving(); return; } // arrived
 
@@ -695,13 +723,15 @@ final class ChapterBotBrain {
 
         if (!dig.isEmpty()) {
             BlockPos first = dig.get(0);
-            if (noDig || !canMine(world, bot, first)) { detour(now); return; }
+            if ((noDig && !escaping) || !canMine(world, bot, first)) { detour(now); return; }
             beginMine(bot, first);
             return;
         }
 
         // never walk off a cliff or into liquid, and start steering round lava / water / cliffs two blocks early
         if (!safeLanding(world, landing)) { detour(now); return; }
+        // don't jump down into pits: only drop more than one block when the goal really is lower
+        if (dyWant == 0 && !jump && !wantDown && dropAt(world, n) >= 2) { detour(now); return; }
         if (dyWant == 0 && !jump && dangerAhead(world, f.add(dx * 2, 0, dz * 2))) { detour(now); return; }
 
         // turn smoothly towards where we want to go instead of snapping round
@@ -753,8 +783,58 @@ final class ChapterBotBrain {
     private static boolean sideFree(ServerWorld world, BlockPos f, int dx, int dz) {
         BlockPos c = f.add(dx, 0, dz);
         BlockPos c2 = f.add(dx * 2, 0, dz * 2);
-        return passable(world, c) && passable(world, c.up()) && safeLanding(world, c)
+        return passable(world, c) && passable(world, c.up()) && safeLanding(world, c) && dropAt(world, c) < 2
                 && passable(world, c2) && passable(world, c2.up()) && !dangerAhead(world, c2);
+    }
+
+    /** How many blocks of air (or nothing solid) there are under this cell before there is ground (or liquid). */
+    private static int dropAt(ServerWorld world, BlockPos feet) {
+        for (int k = 1; k <= 6; k++) {
+            if (!passable(world, feet.down(k))) return k - 1;
+        }
+        return 6;
+    }
+
+    /**
+     * In water: hold jump, swim to the nearest dry land and ignore everything else until out. Returns true while swimming.
+     * (Carpet's plain "jump" is a single hop, which is not enough to stay afloat, so bots used to drown.)
+     */
+    private boolean swimOut(ServerWorld world, ServerPlayerEntity bot) {
+        if (!bot.isTouchingWater()) {
+            if (swimming) {
+                swimming = false;
+                cmd("stop");
+                moving = false;
+                sprinting = false;
+            }
+            return false;
+        }
+        mining = null;
+        huntTarget = null;
+        if (!swimming) {
+            swimming = true;
+            moving = false;
+            sprinting = false;
+            cmd("jump continuous");
+            cmd("move forward");
+        }
+        BlockPos c = bot.getBlockPos();
+        BlockPos.Mutable m = new BlockPos.Mutable();
+        BlockPos best = null;
+        double bd = Double.MAX_VALUE;
+        for (int dx = -9; dx <= 9; dx++) {
+            for (int dz = -9; dz <= 9; dz++) {
+                for (int dy = -1; dy <= 2; dy++) {
+                    m.set(c.getX() + dx, c.getY() + dy, c.getZ() + dz);
+                    if (!passable(world, m) || !passable(world, m.up()) || !solidFloor(world, m.down())) continue;
+                    double d = dx * dx + dz * dz + dy * dy;
+                    if (d < bd) { bd = d; best = m.toImmutable(); }
+                }
+            }
+        }
+        if (best != null) turnToward(bot, best.getX() + 0.5, best.getZ() + 0.5, 100.0, 0.0);
+        else lookAt(bot.getX() + Math.cos(heading) * 4, bot.getEyeY(), bot.getZ() + Math.sin(heading) * 4);
+        return true;
     }
 
     /** Lava, water, fire, cactus... in this cell, or a drop of more than 3 blocks below it. */
@@ -1021,7 +1101,7 @@ final class ChapterBotBrain {
 
         int food = bot.getHungerManager().getFoodLevel();
         int foodItems = count(bot, s -> foodValue(s) > 0);
-        boolean need = foodItems < 3 && food <= 16;
+        boolean need = foodItems < 2 && food <= 13;
 
         // ---- hunting
         if (huntTarget != null) {
@@ -1034,10 +1114,10 @@ final class ChapterBotBrain {
                 stopMoving();
             }
         }
-        if (huntTarget == null && now >= noHuntUntil && foodItems < 3) {
-            AnimalEntity a = nearestAnimal(world, bot, anchor, cfg.chapterTeamMaxDist, need ? 28 : 8);
+        if (huntTarget == null && now >= noHuntUntil && need) { // only when really hungry: wood and tools come first
+            AnimalEntity a = nearestAnimal(world, bot, anchor, cfg.chapterTeamMaxDist, 28);
             if (a != null) { huntTarget = a; huntStart = now; }
-            else if (need) noHuntUntil = now + 100; // nothing around: look again in 5 seconds
+            else noHuntUntil = now + 100; // nothing around: look again in 5 seconds
         }
         if (huntTarget != null) {
             hunt(world, bot, huntTarget, now);
