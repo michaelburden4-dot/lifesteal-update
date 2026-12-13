@@ -2,9 +2,16 @@ package com.lifesteal;
 
 import net.minecraft.block.BlockState;
 import net.minecraft.block.Blocks;
+import net.minecraft.block.Block;
+import net.minecraft.block.CropBlock;
 import net.minecraft.entity.EquipmentSlot;
 import net.minecraft.entity.ItemEntity;
 import net.minecraft.entity.mob.HostileEntity;
+import net.minecraft.entity.passive.AnimalEntity;
+import net.minecraft.entity.passive.ChickenEntity;
+import net.minecraft.entity.passive.CowEntity;
+import net.minecraft.entity.passive.PigEntity;
+import net.minecraft.entity.passive.SheepEntity;
 import net.minecraft.item.Item;
 import net.minecraft.item.ItemStack;
 import net.minecraft.item.Items;
@@ -116,6 +123,14 @@ final class ChapterBotBrain {
     private boolean caveEnclosed;
     private final Set<Long> visited = new HashSet<>();
 
+    // food: hunting animals and harvesting crops (chapter 1)
+    private AnimalEntity huntTarget;
+    private long huntStart, noHuntUntil, nextEat, nextHarvest, nextSafetyFood, cropStart;
+    private BlockPos cropTarget, replantPos;
+    private Block replantBlock;
+    /** chapter 1 bots speed up on their own over longer distances (chapters 2 and 3 set the sprint themselves). */
+    private boolean autoSprint;
+
     ChapterBotBrain(String name, int skill, int offset, double heading) {
         this.name = name;
         this.skill = skill;
@@ -135,7 +150,11 @@ final class ChapterBotBrain {
         if (world != run.world) return;
         LifestealConfig cfg = LifestealConfig.get();
 
-        if (now >= nextFood) { bot.getHungerManager().setFoodLevel(20); nextFood = now + 200; }
+        autoSprint = run.chapter != 2 && run.chapter != 3;
+        if (!autoSprint && now >= nextFood) { // chapters 2 and 3 have no food logic: keep the bots fed
+            bot.getHungerManager().setFoodLevel(20);
+            nextFood = now + 200;
+        }
         if (run.chapter == 2) { // Chapter 2 has its own behaviour: kits instead of crafting, wars instead of mining
             thinkWar(world, bot, run, now);
             return;
@@ -183,6 +202,9 @@ final class ChapterBotBrain {
             mineTick(world, bot);
             return;
         }
+
+        // 3b. hungry? eat, hunt animals, harvest crops
+        if (foodStep(world, bot, anchor, cfg, now)) return;
 
         // 4. pick up what we dropped
         if (now >= ignoreItemsUntil) {
@@ -569,6 +591,7 @@ final class ChapterBotBrain {
 
     private void navigate(ServerWorld world, ServerPlayerEntity bot, Vec3d goal, long now) {
         double ax = goal.x - bot.getX(), az = goal.z - bot.getZ(), dy = goal.y - bot.getY();
+        double len = Math.sqrt(ax * ax + az * az);
         int dyWant = dy > 1.6 ? 1 : dy < -1.6 ? -1 : 0;
         if (noDigDown && dyWant == -1) dyWant = 0; // walk (and fall off ledges), but never dig a staircase / shaft down
         boolean aligned = Math.abs(ax) < 0.8 && Math.abs(az) < 0.8;
@@ -583,13 +606,30 @@ final class ChapterBotBrain {
             if (stuck >= 2) { stuck = 0; detour(now); cmd("jump"); }
         }
 
+        // Which way to walk? On level ground the bot heads straight for the goal in ANY direction (the block grid is only
+        // used to check what is in the way, in 8 directions). Going up / down a staircase, detours and arriving still
+        // use the old one-axis-at-a-time movement.
         int dx, dz;
+        double ux = 0, uz = 0;
+        boolean freeDir = false;
         if (now < detourUntil) { dx = detourDx; dz = detourDz; }
-        else if (aligned) { int[] c = cardinal(heading); dx = c[0]; dz = c[1]; }
-        else if (Math.abs(ax) >= Math.abs(az)) { dx = ax > 0 ? 1 : -1; dz = 0; }
-        else { dx = 0; dz = az > 0 ? 1 : -1; }
+        else if (aligned || len < 0.01) { int[] c = cardinal(heading); dx = c[0]; dz = c[1]; }
+        else {
+            ux = ax / len;
+            uz = az / len;
+            dx = Math.abs(ux) > 0.38 ? (ux > 0 ? 1 : -1) : 0; // 22.5 degree sectors -> 8 directions
+            dz = Math.abs(uz) > 0.38 ? (uz > 0 ? 1 : -1) : 0;
+            freeDir = dyWant == 0;
+        }
 
         BlockPos f = bot.getBlockPos();
+
+        // a diagonal step needs both neighbouring cells free, otherwise slide along the longer axis like before
+        if (dx != 0 && dz != 0 && (!freeDir || !(passable(world, f.add(dx, 0, 0)) && passable(world, f.add(dx, 1, 0))
+                && passable(world, f.add(0, 0, dz)) && passable(world, f.add(0, 1, dz))))) {
+            if (Math.abs(ax) >= Math.abs(az)) dz = 0; else dx = 0;
+            freeDir = false;
+        }
 
         // can't climb straight up (e.g. the top of a tree): give that target up
         if (aligned && dyWant == 1) {
@@ -649,13 +689,45 @@ final class ChapterBotBrain {
         // never walk off a cliff or into liquid
         if (!safeLanding(world, landing)) { detour(now); return; }
 
-        Vec3d look = Vec3d.ofCenter(n);
-        lookAt(look.x, bot.getEyeY(), look.z);
+        // turn smoothly towards where we want to go instead of snapping round
+        if (freeDir) turnToward(bot, bot.getX() + ux * 4, bot.getZ() + uz * 4, 38.0, (rnd.nextDouble() - 0.5) * 5.0);
+        else turnToward(bot, n.getX() + 0.5, n.getZ() + 0.5, 55.0, 0.0);
         if (!moving) { cmd("move forward"); moving = true; }
+
+        // sprint over longer distances, and bunny-hop while doing it when the ground ahead is flat and clear
+        boolean far = dyWant == 0 && len > 9;
+        if (autoSprint) setSprint(far && bot.getHungerManager().getFoodLevel() > 6);
         if (bot.isOnGround() && now - lastJump > 8 && (jump || bot.horizontalCollision)) {
             cmd("jump");
             lastJump = now;
+        } else if (bot.isOnGround() && sprinting && far && now - lastJump > 12 && clearRun(world, f, dx, dz)) {
+            cmd("jump");
+            lastJump = now;
         }
+    }
+
+    /** Aim the bot at (tx, tz) by turning at most maxStep degrees per decision (plus a little jitter), via Carpet's "look at". */
+    private void turnToward(ServerPlayerEntity bot, double tx, double tz, double maxStep, double jitterDeg) {
+        double ux = tx - bot.getX(), uz = tz - bot.getZ();
+        if (ux * ux + uz * uz < 1.0e-4) return;
+        double want = Math.toDegrees(Math.atan2(-ux, uz)) + jitterDeg; // Minecraft yaw: 0 = +z, 90 = -x
+        double cur = bot.getYaw();
+        double diff = want - cur;
+        diff = diff - 360.0 * Math.floor((diff + 180.0) / 360.0);      // wrap to [-180, 180)
+        if (diff > maxStep) diff = maxStep;
+        else if (diff < -maxStep) diff = -maxStep;
+        double yaw = Math.toRadians(cur + diff);
+        lookAt(bot.getX() - Math.sin(yaw) * 4.0, bot.getEyeY(), bot.getZ() + Math.cos(yaw) * 4.0);
+    }
+
+    /** Flat, open ground for the next 4 blocks in direction (dx, dz): safe to sprint-jump. */
+    private static boolean clearRun(ServerWorld world, BlockPos f, int dx, int dz) {
+        for (int k = 1; k <= 4; k++) {
+            BlockPos c = f.add(dx * k, 0, dz * k);
+            if (!passable(world, c) || !passable(world, c.up()) || !passable(world, c.up(2))) return false;
+            if (!solidFloor(world, c.down())) return false;
+        }
+        return true;
     }
 
     private void addIfBlocked(ServerWorld world, List<BlockPos> list, BlockPos p) {
@@ -774,6 +846,180 @@ final class ChapterBotBrain {
             if (anchor != null && dist(e.getX(), e.getZ(), anchor.x, anchor.z) > maxDist - 4) continue;
             double d = bot.squaredDistanceTo(e);
             if (d < bd) { bd = d; best = e; }
+        }
+        return best;
+    }
+
+    // ================================================================== food: hunting animals and harvesting crops
+
+    /** Nutrition of one item as a bot eats it (raw meat counts as cooked once the bot has a furnace); 0 = not food. */
+    private int foodValue(ItemStack s) {
+        boolean cook = hasFurnace;
+        if (s.isOf(Items.COOKED_BEEF) || s.isOf(Items.COOKED_PORKCHOP)) return 8;
+        if (s.isOf(Items.COOKED_MUTTON) || s.isOf(Items.COOKED_CHICKEN)) return 6;
+        if (s.isOf(Items.BEEF) || s.isOf(Items.PORKCHOP)) return cook ? 8 : 3;
+        if (s.isOf(Items.MUTTON) || s.isOf(Items.CHICKEN)) return cook ? 6 : 2;
+        if (s.isOf(Items.BREAD) || s.isOf(Items.BAKED_POTATO)) return 5;
+        if (s.isOf(Items.POTATO)) return cook ? 5 : 1;
+        if (s.isOf(Items.CARROT)) return 3;
+        if (s.isOf(Items.BEETROOT)) return 1;
+        return 0;
+    }
+
+    /** Eat the best food in the inventory (simulated: the stack shrinks and the hunger bar fills). */
+    private void eat(ServerPlayerEntity bot) {
+        var inv = bot.getInventory();
+        int bestSlot = -1, bestVal = 0;
+        for (int i = 0; i < 36; i++) {
+            ItemStack st = inv.getStack(i);
+            if (st.isEmpty()) continue;
+            int v = foodValue(st);
+            if (v > bestVal) { bestVal = v; bestSlot = i; }
+        }
+        if (bestSlot < 0) return;
+        inv.getStack(bestSlot).decrement(1);
+        int food = bot.getHungerManager().getFoodLevel();
+        bot.getHungerManager().setFoodLevel(Math.min(20, food + bestVal));
+        bot.swingHand(Hand.MAIN_HAND, true);
+    }
+
+    /**
+     * Chapter 1 food logic. Returns true if the bot is busy with food this decision.
+     * Bots now really get hungry: they eat what they carry, and when they are running low they hunt cows, pigs, sheep and
+     * chickens (picking up the meat that drops), or harvest ripe crops (and replant them) if there are any around.
+     */
+    private boolean foodStep(ServerWorld world, ServerPlayerEntity bot, Vec3d anchor, LifestealConfig cfg, long now) {
+        if (now >= nextEat) {
+            nextEat = now + 20;
+            // 3 wheat -> 1 bread (simulated crafting)
+            if (count(bot, s -> s.isOf(Items.WHEAT)) >= 3) {
+                take(bot, s -> s.isOf(Items.WHEAT), 3);
+                give(bot, new ItemStack(Items.BREAD, 1));
+            }
+            if (bot.getHungerManager().getFoodLevel() <= 14) eat(bot);
+            // never starve to death in the middle of the story
+            if (bot.getHungerManager().getFoodLevel() <= 1 && now >= nextSafetyFood) {
+                bot.getHungerManager().setFoodLevel(6);
+                nextSafetyFood = now + 1200;
+            }
+        }
+
+        // put a harvested crop back (simulated seeds)
+        if (replantPos != null) {
+            if (world.getBlockState(replantPos).isAir() && replantBlock != null
+                    && world.getBlockState(replantPos.down()).isOf(Blocks.FARMLAND)) {
+                world.setBlockState(replantPos, replantBlock.getDefaultState());
+            }
+            if (mining == null) replantPos = null;
+        }
+
+        int food = bot.getHungerManager().getFoodLevel();
+        int foodItems = count(bot, s -> foodValue(s) > 0);
+        boolean need = foodItems < 3 && food <= 16;
+
+        // ---- hunting
+        if (huntTarget != null) {
+            if (!huntTarget.isAlive() || huntTarget.isRemoved()) {
+                huntTarget = null;
+                stopMoving();
+            } else if (now - huntStart > 600) { // couldn't get it: leave animals alone for a while
+                huntTarget = null;
+                noHuntUntil = now + 900;
+                stopMoving();
+            }
+        }
+        if (huntTarget == null && now >= noHuntUntil && foodItems < 3) {
+            AnimalEntity a = nearestAnimal(world, bot, anchor, cfg.chapterTeamMaxDist, need ? 28 : 8);
+            if (a != null) { huntTarget = a; huntStart = now; }
+            else if (need) noHuntUntil = now + 100; // nothing around: look again in 5 seconds
+        }
+        if (huntTarget != null) {
+            hunt(world, bot, huntTarget, now);
+            return true;
+        }
+
+        // ---- farming: ripe crops nearby
+        if (need && cropTarget == null && now >= nextHarvest) {
+            nextHarvest = now + 60;
+            cropTarget = findCrop(world, bot, anchor, cfg.chapterTeamMaxDist, now);
+            cropStart = now;
+        }
+        if (cropTarget != null) {
+            if (!ripeCrop(world, cropTarget) || now - cropStart > 400) {
+                if (now - cropStart > 400) blacklist(cropTarget, now);
+                cropTarget = null;
+                return false;
+            }
+            Vec3d c = Vec3d.ofCenter(cropTarget);
+            if (bot.getEyePos().distanceTo(c) <= 3.5) {
+                replantPos = cropTarget;
+                replantBlock = world.getBlockState(cropTarget).getBlock();
+                beginMine(bot, cropTarget);
+                cropTarget = null;
+            } else {
+                noDig = true;
+                navigate(world, bot, c, now);
+            }
+            return true;
+        }
+        return false;
+    }
+
+    /** Chase and kill one animal: sprint at it, then swing the sword. */
+    private void hunt(ServerWorld world, ServerPlayerEntity bot, AnimalEntity a, long now) {
+        mining = null;
+        double d = bot.distanceTo(a);
+        selectHotbar(SLOT_SWORD);
+        if (d > 3.0) {
+            noDig = true;
+            navigate(world, bot, new Vec3d(a.getX(), a.getY(), a.getZ()), now);
+            if (autoSprint) setSprint(d > 5 && bot.getHungerManager().getFoodLevel() > 6);
+            return;
+        }
+        stopMoving();
+        lookAt(a.getX(), a.getY() + a.getHeight() * 0.6, a.getZ());
+        if (now - lastAttack >= 12) {
+            cmd("attack once");
+            lastAttack = now;
+        }
+    }
+
+    private AnimalEntity nearestAnimal(ServerWorld world, ServerPlayerEntity bot, Vec3d anchor, double maxDist, double radius) {
+        List<AnimalEntity> list = world.getEntitiesByClass(AnimalEntity.class, bot.getBoundingBox().expand(radius, 8, radius),
+                e -> e.isAlive() && !e.isBaby() && !e.hasCustomName()
+                        && (e instanceof CowEntity || e instanceof PigEntity || e instanceof SheepEntity || e instanceof ChickenEntity));
+        AnimalEntity best = null;
+        double bd = Double.MAX_VALUE;
+        for (AnimalEntity e : list) {
+            if (Math.abs(e.getY() - bot.getY()) > 6) continue;
+            if (anchor != null && dist(e.getX(), e.getZ(), anchor.x, anchor.z) > maxDist - 4) continue;
+            double d = bot.squaredDistanceTo(e);
+            if (d < bd) { bd = d; best = e; }
+        }
+        return best;
+    }
+
+    private static boolean ripeCrop(ServerWorld world, BlockPos p) {
+        BlockState st = world.getBlockState(p);
+        return st.getBlock() instanceof CropBlock crop && crop.isMature(st);
+    }
+
+    /** Nearest ripe wheat / carrot / potato / beetroot within 12 blocks of the bot (and inside the team area). */
+    private BlockPos findCrop(ServerWorld world, ServerPlayerEntity bot, Vec3d anchor, double maxDist, long now) {
+        BlockPos c = bot.getBlockPos();
+        BlockPos.Mutable m = new BlockPos.Mutable();
+        BlockPos best = null;
+        double bd = Double.MAX_VALUE;
+        for (int dx = -12; dx <= 12; dx++) {
+            for (int dz = -12; dz <= 12; dz++) {
+                for (int dy = -2; dy <= 2; dy++) {
+                    m.set(c.getX() + dx, c.getY() + dy, c.getZ() + dz);
+                    if (!ripeCrop(world, m) || blacklisted(m, now)) continue;
+                    if (anchor != null && dist(m.getX() + 0.5, m.getZ() + 0.5, anchor.x, anchor.z) > maxDist - 4) continue;
+                    double d = dx * dx + dz * dz + dy * dy;
+                    if (d < bd) { bd = d; best = m.toImmutable(); }
+                }
+            }
         }
         return best;
     }

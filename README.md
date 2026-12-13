@@ -32,7 +32,11 @@ Notes on how it behaves:
 - The player in the middle is `chapterLeader` in `config/lifesteal.json` (default `Mapicc`, who created the server). If he
   is on your team, the best-skilled bot is used instead; if he never shows up, another bot takes his place.
 - Crafting and smelting are **simulated in the bot's inventory** (no crafting table / furnace blocks are placed).
-  Bots are kept fed and fight nearby hostile mobs. Mining uses the real tool/hardness rules, so stone needs a pickaxe,
+  Chapter 1 bots get hungry for real (chapters 2 and 3 still keep them fed): they eat what they carry, and when they run low they
+  sprint after and kill nearby cows, pigs, sheep and chickens (raw meat counts as cooked once they own a furnace), or harvest
+  ripe wheat / carrots / potatoes / beetroot and replant it (3 wheat = 1 bread, simulated). They fight nearby hostile mobs.
+  Bots walk straight towards their goal in any direction (diagonals included), turn smoothly instead of snapping, sprint over
+  longer distances and bunny-hop while sprinting on flat open ground. Mining uses the real tool/hardness rules, so stone needs a pickaxe,
   iron and lapis need a stone pickaxe, diamonds, gold, redstone and emeralds need an iron pickaxe. Coal is used as
   furnace fuel. Cave walking (`CaveFinder.java`) only uses 1-block steps up and drops of up to 3 blocks, and avoids
   lava, water and anything that hurts; ore next to lava or water is left alone.
