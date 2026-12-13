@@ -57,6 +57,8 @@ public final class ChapterManager {
         /** Which group the human belongs to (0 unless they joined another team in chapter 2). */
         int humanGroup = 0;
         final Random rnd = new Random();
+        /** Earliest tick any bot may chat again, so 60 bots never flood the chat. */
+        long nextChatAt;
         Phase phase = Phase.SPAWNING;
         Vec3d center;
         String leader;
