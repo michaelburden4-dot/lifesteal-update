@@ -130,6 +130,13 @@ final class ChapterBotBrain {
     private Block replantBlock;
     /** chapter 1 bots speed up on their own over longer distances (chapters 2 and 3 set the sprint themselves). */
     private boolean autoSprint;
+    // obstacle avoidance: what the last navigate() call was trying to do (so a detour can pick a free side)
+    private ServerWorld lastWorld;
+    private BlockPos lastFeet;
+    private int lastDx, lastDz;
+    // chat
+    private long nextChat;
+    private String lastLine = "";
 
     ChapterBotBrain(String name, int skill, int offset, double heading) {
         this.name = name;
@@ -151,6 +158,7 @@ final class ChapterBotBrain {
         LifestealConfig cfg = LifestealConfig.get();
 
         autoSprint = run.chapter != 2 && run.chapter != 3;
+        chatter(bot, run, now);
         if (!autoSprint && now >= nextFood) { // chapters 2 and 3 have no food logic: keep the bots fed
             bot.getHungerManager().setFoodLevel(20);
             nextFood = now + 200;
@@ -631,6 +639,12 @@ final class ChapterBotBrain {
             freeDir = false;
         }
 
+        lastWorld = world;
+        lastFeet = f;
+        lastDx = dx;
+        lastDz = dz;
+        if (dx != 0 && dz != 0) { if (Math.abs(ax) >= Math.abs(az)) lastDz = 0; else lastDx = 0; }
+
         // can't climb straight up (e.g. the top of a tree): give that target up
         if (aligned && dyWant == 1) {
             if (target != null) blacklist(target, now);
@@ -686,8 +700,9 @@ final class ChapterBotBrain {
             return;
         }
 
-        // never walk off a cliff or into liquid
+        // never walk off a cliff or into liquid, and start steering round lava / water / cliffs two blocks early
         if (!safeLanding(world, landing)) { detour(now); return; }
+        if (dyWant == 0 && !jump && dangerAhead(world, f.add(dx * 2, 0, dz * 2))) { detour(now); return; }
 
         // turn smoothly towards where we want to go instead of snapping round
         if (freeDir) turnToward(bot, bot.getX() + ux * 4, bot.getZ() + uz * 4, 38.0, (rnd.nextDouble() - 0.5) * 5.0);
@@ -734,11 +749,35 @@ final class ChapterBotBrain {
         if (!passable(world, p)) list.add(p);
     }
 
+    /** True if stepping one block (dx, dz) from f (and the block after it) is open, flat enough and safe to walk on. */
+    private static boolean sideFree(ServerWorld world, BlockPos f, int dx, int dz) {
+        BlockPos c = f.add(dx, 0, dz);
+        BlockPos c2 = f.add(dx * 2, 0, dz * 2);
+        return passable(world, c) && passable(world, c.up()) && safeLanding(world, c)
+                && passable(world, c2) && passable(world, c2.up()) && !dangerAhead(world, c2);
+    }
+
+    /** Lava, water, fire, cactus... in this cell, or a drop of more than 3 blocks below it. */
+    private static boolean dangerAhead(ServerWorld world, BlockPos c) {
+        BlockState s = world.getBlockState(c);
+        if (!s.getFluidState().isEmpty() || hazard(s)) return true;
+        return passable(world, c) && !safeLanding(world, c);
+    }
+
     /** Step sideways for a few seconds; after repeated failures give up on the current target. */
     private void detour(long now) {
         stopMoving();
         int[][] dirs = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
         int[] d = dirs[rnd.nextInt(4)];
+        // go round the obstacle: prefer a free side (left / right of where we were heading), then back off
+        if (lastWorld != null && lastFeet != null && (lastDx != 0 || lastDz != 0)) {
+            int[][] sides = rnd.nextBoolean()
+                    ? new int[][]{{-lastDz, lastDx}, {lastDz, -lastDx}, {-lastDx, -lastDz}}
+                    : new int[][]{{lastDz, -lastDx}, {-lastDz, lastDx}, {-lastDx, -lastDz}};
+            for (int[] sd : sides) {
+                if (sideFree(lastWorld, lastFeet, sd[0], sd[1])) { d = sd; break; }
+            }
+        }
         detourDx = d[0];
         detourDz = d[1];
         detourUntil = now + 40 + rnd.nextInt(40);
@@ -850,6 +889,73 @@ final class ChapterBotBrain {
         return best;
     }
 
+    // ================================================================== chat
+
+    private static final String[] CHAT_ANY = {
+            "this world is huge", "anyone else lagging?", "lol", "ok where is everyone", "we are lifesteal", "lets goooo",
+            "dont die guys", "is it day or night rn", "nice biome", "my keyboard is smoking", "honestly this is fun",
+            "who else is just vibing", "wait what was that sound", "gg so far", "ok i have a plan. kinda", "lifesteal!!"
+    };
+    private static final String[] CHAT_WOOD = {
+            "need more wood", "chopping trees rn", "these trees go on forever", "need planks for a pickaxe",
+            "wood first, everything else later", "anyone got a spare axe?"
+    };
+    private static final String[] CHAT_STONE = {
+            "stone time", "getting cobble for a furnace", "pickaxe go brrr", "need 8 cobble for the furnace",
+            "stone tools are so much better"
+    };
+    private static final String[] CHAT_IRON = {
+            "looking for a cave with iron", "anybody found a cave?", "need iron", "iron armor soon",
+            "furnace is ready, just need ore", "these caves are scary"
+    };
+    private static final String[] CHAT_DIAMOND = {
+            "diamonds diamonds diamonds", "iron gear done, time for diamonds", "found any diamonds yet?",
+            "need a diamond pickaxe", "going deeper", "i can hear the caves"
+    };
+    private static final String[] CHAT_HUNGRY = {
+            "im so hungry", "need food", "gonna hunt some cows", "starving rn", "anyone see a pig?", "where are all the animals"
+    };
+    private static final String[] CHAT_HURT = {
+            "ouch", "low health!!", "that was close", "i need to heal", "im almost dead lol"
+    };
+    private static final String[] CHAT_WAR = {
+            "for the team!", "stay together", "watch your back", "who has spare armor?", "dont go alone", "we got this"
+    };
+    private static final String[] CHAT_BOUNTY = {
+            "anyone seen my target?", "this bounty is mine", "dont run", "where did they go", "hunting season", "gonna find them"
+    };
+
+    /** Every few minutes a bot says something about what it is doing. Throttled per bot and for the whole run. */
+    private void chatter(ServerPlayerEntity bot, ChapterManager.Run run, long now) {
+        LifestealConfig cfg = LifestealConfig.get();
+        if (!cfg.chapterBotChat) return;
+        if (run.chapter == 1 && !runDone) return; // still sprinting away from the spawn circle
+        if (nextChat == 0) { nextChat = now + cfg.chapterBotChatMinTicks / 2 + rnd.nextInt(cfg.chapterBotChatMinTicks * 2); return; }
+        if (now < nextChat) return;
+        nextChat = now + cfg.chapterBotChatMinTicks + rnd.nextInt(cfg.chapterBotChatMinTicks * 2);
+        if (now < run.nextChatAt) return;                 // somebody else spoke a moment ago
+        run.nextChatAt = now + 160 + rnd.nextInt(240);
+        String[] pool;
+        int roll = rnd.nextInt(100);
+        if (bot.getHealth() <= 8.0f && roll < 60) pool = CHAT_HURT;
+        else if (run.chapter == 2) pool = roll < 55 ? CHAT_WAR : CHAT_ANY;
+        else if (run.chapter == 3) pool = roll < 55 ? CHAT_BOUNTY : CHAT_ANY;
+        else if (bot.getHungerManager().getFoodLevel() <= 10 && roll < 60) pool = CHAT_HUNGRY;
+        else if (roll < 30) pool = CHAT_ANY;
+        else {
+            switch (currentTask(bot)) {
+                case WOOD -> pool = CHAT_WOOD;
+                case STONE -> pool = CHAT_STONE;
+                case IRON -> pool = CHAT_IRON;
+                default -> pool = CHAT_DIAMOND;
+            }
+        }
+        String line = pool[rnd.nextInt(pool.length)];
+        if (line.equals(lastLine)) return;
+        lastLine = line;
+        ChapterManager.say(server, name, line);
+    }
+
     // ================================================================== food: hunting animals and harvesting crops
 
     /** Nutrition of one item as a bot eats it (raw meat counts as cooked once the bot has a furnace); 0 = not food. */
@@ -957,7 +1063,7 @@ final class ChapterBotBrain {
                 beginMine(bot, cropTarget);
                 cropTarget = null;
             } else {
-                noDig = true;
+                noDig = false;
                 navigate(world, bot, c, now);
             }
             return true;
@@ -971,7 +1077,7 @@ final class ChapterBotBrain {
         double d = bot.distanceTo(a);
         selectHotbar(SLOT_SWORD);
         if (d > 3.0) {
-            noDig = true;
+            noDig = false; // break whatever is in the way (leaves, dirt, a hillside...)
             navigate(world, bot, new Vec3d(a.getX(), a.getY(), a.getZ()), now);
             if (autoSprint) setSprint(d > 5 && bot.getHungerManager().getFoodLevel() > 6);
             return;
