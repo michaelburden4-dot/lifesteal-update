@@ -380,7 +380,7 @@ public final class ChapterManager {
         if (r.chapter == 3) r.c3.tick(server, owner, tick);
 
         // the bots' own thinking
-        r.scanBudget = 2;
+        r.scanBudget = 3;
         r.caveBudget = 1;
         for (ChapterBotBrain brain : new ArrayList<>(r.brains.values())) {
             if ((tick + brain.offset) % ChapterBotBrain.THINK == 0) brain.think(server, r, tick);
