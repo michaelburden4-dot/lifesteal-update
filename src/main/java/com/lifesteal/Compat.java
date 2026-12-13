@@ -18,5 +18,12 @@ final class Compat {
     /** Position of any entity (built from getX/Y/Z, which never changed name). */
     static net.minecraft.util.math.Vec3d pos(net.minecraft.entity.Entity e) {
         return new net.minecraft.util.math.Vec3d(e.getX(), e.getY(), e.getZ());
+    }     static void runCommand(MinecraftServer server, String command) {
+        String c = command.startsWith("/") ? command.substring(1) : command;
+        try {
+            server.getCommandManager().getDispatcher().execute(c, server.getCommandSource().withSilent());
+        } catch (Exception e) {
+            // ignore failed commands, like executeWithPrefix did
+        }
     }
 }
